@@ -224,6 +224,9 @@ pub enum Op {
     AfdFReduceScatter(AfdFCollectiveOp),
     /// AFD A-side cross-EP local HBM reduce-add (Python `AFDCombine`).
     AfdCombine(AfdCombineOp),
+    /// Whole-decode exposed communication from a qualified Kimi graph trace.
+    /// Tag 51 preserves existing v32 encodings. Older readers reject this new tag on decode.
+    KimiK31FusedAllReduce(crate::operators::kimi_fused_allreduce::KimiK31FusedAllReduceOp),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -323,6 +326,7 @@ impl Op {
             Op::Glm53Router(o) => o.weight_bytes(),
             Op::Glm53Ffn(o) => o.weight_bytes(),
             Op::MeasuredComposite(o) => o.weight_bytes,
+            Op::KimiK31FusedAllReduce(_) => 0.0,
             Op::Glm53Primitive(o) => o.weight_bytes(),
             Op::TokenScale(o) => o.op.weight_bytes(),
             Op::Gemm(o) => o.weights_bytes(),
@@ -380,6 +384,39 @@ impl Op {
         }
     }
 
+    /// Peel shape-preserving wrappers around a single primary.
+    pub(super) fn without_identity_wrappers(&self) -> &Op {
+        let mut op = self;
+        loop {
+            op = match op {
+                Op::TokenScale(scale)
+                    if scale.numerator != 0 && scale.numerator == scale.denominator =>
+                {
+                    &scale.op
+                }
+                Op::Overlap(group) => match (group.group_a.as_slice(), group.group_b.as_slice()) {
+                    ([only], []) | ([], [only]) => only,
+                    _ => return op,
+                },
+                _ => return op,
+            };
+        }
+    }
+
+    pub(crate) fn child_groups(&self) -> [&[Op]; 2] {
+        match self {
+            Op::Fallback(o) => [std::slice::from_ref(o.primary.as_ref()), &o.fallback],
+            Op::Overlap(o) => [&o.group_a, &o.group_b],
+            Op::TokenScale(o) => [std::slice::from_ref(o.op.as_ref()), &[]],
+            Op::Dsv41Stage(o) => [&o.children, &[]],
+            Op::FpmForward(o) => [&o.sol_ops, &[]],
+            Op::Glm53Attention(o) => [&o.measured, &[]],
+            Op::Glm53Ffn(o) => [&o.children, &o.measured],
+            Op::Glm53Primitive(o) => [&o.children, &o.measured],
+            _ => [&[], &[]],
+        }
+    }
+
     /// Stable op name (Python `op._name`). Used by session code to filter
     /// (e.g. context-attention exclusion in mix-step composition) and for
     /// debugging.
@@ -395,6 +432,7 @@ impl Op {
             Op::Glm53Router(o) => &o.name,
             Op::Glm53Ffn(o) => &o.name,
             Op::MeasuredComposite(o) => &o.name,
+            Op::KimiK31FusedAllReduce(o) => &o.name,
             Op::Glm53Primitive(o) => &o.name,
             Op::TokenScale(o) => o.op.name(),
             Op::Gemm(o) => &o.name,
@@ -454,6 +492,7 @@ impl Op {
             Op::Glm53Router(o) => o.name = name,
             Op::Glm53Ffn(o) => o.name = name,
             Op::MeasuredComposite(o) => o.name = name,
+            Op::KimiK31FusedAllReduce(o) => o.name = name,
             Op::Glm53Primitive(o) => o.name = name,
             Op::TokenScale(o) => o.op.set_name(name),
             Op::Gemm(o) => o.name = name,
@@ -503,6 +542,7 @@ impl Op {
         match self {
             Op::TokenScale(o) => o.op.set_scale_factor(scale_factor),
             Op::MeasuredComposite(o) => o.scale_factor = scale_factor,
+            Op::KimiK31FusedAllReduce(o) => o.scale_factor = scale_factor,
             Op::Gemm(o) => o.scale_factor = scale_factor,
             Op::Embedding(o) => o.scale_factor = scale_factor,
             Op::Elementwise(o) => o.scale_factor = scale_factor,
@@ -664,6 +704,17 @@ impl Op {
         db: &PerfDatabase,
         ctx: &RuntimeContext,
     ) -> Result<PerformanceResult, AicError> {
+        self.query_with_decode_history(db, ctx, ctx.s.saturating_sub(1))
+    }
+
+    /// The Kimi graph is indexed by KV history before the decode token.
+    /// Component operators retain the caller's sequence-length convention.
+    pub(crate) fn query_with_decode_history(
+        &self,
+        db: &PerfDatabase,
+        ctx: &RuntimeContext,
+        past: u32,
+    ) -> Result<PerformanceResult, AicError> {
         match self {
             Op::Dsv41Attention(op) => op.query(db, ctx),
             Op::Dsv41Mhc(op) => op.query(db, ctx.num_tokens),
@@ -675,6 +726,7 @@ impl Op {
             Op::Glm53Router(op) => op.query(db, ctx.num_tokens),
             Op::Glm53Ffn(op) => op.query(db, ctx),
             Op::MeasuredComposite(op) => op.query(db, ctx),
+            Op::KimiK31FusedAllReduce(op) => op.query(db, &RuntimeContext { s: past, ..*ctx }),
             Op::Glm53Primitive(op) => op.query(db, ctx),
             Op::TokenScale(op) => {
                 let scaled = RuntimeContext {
@@ -682,7 +734,7 @@ impl Op {
                     num_tokens: op.scale_tokens(ctx.num_tokens)?,
                     ..*ctx
                 };
-                op.op.query(db, &scaled)
+                op.op.query_with_decode_history(db, &scaled, past)
             }
             Op::Gemm(op) => op.query(db, ctx.num_tokens, None),
             Op::Embedding(op) => op.query(db, ctx.num_tokens),
@@ -743,11 +795,11 @@ impl Op {
                 // legs) source-NEUTRAL instead of poisoning the tag to Mixed.
                 let mut total_a = PerformanceResult::new(0.0, Source::Empirical);
                 for inner in &op.group_a {
-                    total_a = total_a.plus(inner.query(db, ctx)?);
+                    total_a = total_a.plus(inner.query_with_decode_history(db, ctx, past)?);
                 }
                 let mut total_b = PerformanceResult::new(0.0, Source::Empirical);
                 for inner in &op.group_b {
-                    total_b = total_b.plus(inner.query(db, ctx)?);
+                    total_b = total_b.plus(inner.query_with_decode_history(db, ctx, past)?);
                 }
                 let latency_ms = total_a.latency_ms.max(total_b.latency_ms);
                 let energy_wms = total_a.energy_wms + total_b.energy_wms;
@@ -759,6 +811,17 @@ impl Op {
                 )
             }
             Op::Fallback(op) => {
+                // The trace has no roofline. SOL diagnostics use the sum of its component rooflines.
+                if db.database_mode == crate::common::enums::DatabaseMode::SolFull
+                    && let Op::KimiK31FusedAllReduce(curve) = op.primary.without_identity_wrappers()
+                {
+                    curve.validate_database(&db.silicon_view())?;
+                    let mut total = PerformanceResult::new(0.0, Source::Sol);
+                    for child in &op.fallback {
+                        total = total.plus(child.query_with_decode_history(db, ctx, past)?);
+                    }
+                    return Ok(total.clamp_non_negative());
+                }
                 // Mirrors Python `FallbackOp.query`: try the primary; on
                 // perf-DB-class failure, sum the fallback chain instead.
                 // (Python additionally caches `primary_unavailable=True` to
@@ -780,7 +843,7 @@ impl Op {
                     } else {
                         db
                     };
-                match op.primary.query(primary_db, ctx) {
+                match op.primary.query_with_decode_history(primary_db, ctx, past) {
                     // Primary result passes through verbatim — its energy
                     // rides along (Python returns `self._primary.query(...)`).
                     Ok(r) => Ok(r),
@@ -794,7 +857,7 @@ impl Op {
                         // `plus`'s zero-identity rule.
                         let mut total = PerformanceResult::new(0.0, Source::Empirical);
                         for inner in &op.fallback {
-                            total = total.plus(inner.query(db, ctx)?);
+                            total = total.plus(inner.query_with_decode_history(db, ctx, past)?);
                         }
                         // `with_energy` (sol: None) keeps the pre-existing
                         // composed-result behavior: only the SOURCE semantics

@@ -1366,6 +1366,7 @@ impl Engine {
                 "fpm_fmha_dtype requires forward_model='fpm'".into(),
             ));
         }
+        crate::operators::kimi_fused_allreduce::validate_spec(&spec, &db)?;
         Self::validate_engine_database_mode(spec.engine.database_mode)?;
         Self::validate_engine_database_mode(db.database_mode)?;
         if spec.engine.database_mode != db.database_mode {
@@ -2256,7 +2257,15 @@ impl Engine {
         while i < upper {
             // Python `s = isl + i + 1`. NOTE the `+1` — distinct from the FPM
             // bridge's `context_length = isl + i` packing convention.
-            let s = runtime.isl + i + 1;
+            let past = runtime.isl + i;
+            let ctx = generation_op_runtime(
+                bs,
+                runtime.beam_width,
+                past + 1,
+                runtime.gen_seq_imbalance_correction_scale,
+                0,
+                None,
+            );
             let repeat_count = stride.min(upper - i);
             // Per-step name fold FIRST (Python's per-iteration dict), with
             // the phase-dict source merge (mismatch -> Mixed, no
@@ -2266,10 +2275,8 @@ impl Engine {
                 Some(plan),
                 op_memo,
                 &self.db,
-                bs,
-                runtime.beam_width,
-                s,
-                runtime.gen_seq_imbalance_correction_scale,
+                &ctx,
+                past,
                 false,
                 |index, op, r| {
                     let r = r.into_owned();
@@ -3739,7 +3746,7 @@ impl Engine {
     }
 
     /// Evaluate an index-addressed sublist of the compiled GENERATION op list
-    /// at the decode-step shape (see [`Self::evaluate_context_ops`]).
+    /// at the decode-step shape. `s` includes the current decode token.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_generation_ops(
         &self,
@@ -3775,6 +3782,24 @@ impl Engine {
         Ok(strip_per_op_metadata(out.into_values()))
     }
 
+    fn validate_ad_hoc_ops(ops: &[Op]) -> Result<(), AicError> {
+        fn contains_kimi_curve(op: &Op) -> bool {
+            matches!(op, Op::KimiK31FusedAllReduce(_))
+                || op
+                    .child_groups()
+                    .into_iter()
+                    .flatten()
+                    .any(contains_kimi_curve)
+        }
+        Self::reject_sd_round_ops(ops)?;
+        if ops.iter().any(contains_kimi_curve) {
+            return Err(AicError::InvalidEngineConfig(
+                "Kimi fused all-reduce requires a qualified compiled decode op".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Evaluate an ad-hoc op list (a JSON array of `OpSpec` objects, the same
     /// externally-tagged encoding `EngineSpec` uses) against this engine's
     /// database. Serves op lists that are deliberately NOT in the compiled
@@ -3795,7 +3820,7 @@ impl Engine {
         let ops: Vec<Op> = serde_json::from_str(ops_json).map_err(|e| {
             AicError::InvalidEngineConfig(format!("evaluate_ops_json: invalid op list JSON: {e}"))
         })?;
-        Self::reject_sd_round_ops(&ops)?;
+        Self::validate_ad_hoc_ops(&ops)?;
         let mut out = PerOpFold::new(if is_context { "context" } else { "generation" });
         for op in &ops {
             let r = if is_context {
@@ -3903,7 +3928,7 @@ impl Engine {
                 "evaluate_ops_sol_json: invalid op list JSON: {e}"
             ))
         })?;
-        Self::reject_sd_round_ops(&ops)?;
+        Self::validate_ad_hoc_ops(&ops)?;
         let sol_db = self.db.sol_full_view();
         let mut out = PerOpSolFold::default();
         for op in &ops {
@@ -4524,10 +4549,8 @@ impl Engine {
                 Some(&self.generation_plan),
                 Some(op_memo),
                 &self.db,
-                n_decode,
-                1,
+                &runtime,
                 kv_per_req,
-                1.0,
                 false,
                 |index, op, result| {
                     let slot = Some(self.generation_plan.name_slot(index));
@@ -5838,6 +5861,170 @@ pub(crate) mod tests {
             .expect("formula-only empirical mode must not require a perf-data directory");
 
         assert_eq!(engine.database().database_mode, DatabaseMode::Empirical);
+    }
+
+    #[test]
+    fn saved_kimi_allreduce_rejects_wrong_model_database_or_tensor_parallelism() {
+        use crate::operators::OverlapOp;
+        use crate::perfmodel::DataType::*;
+
+        let mut config = fixture_engine_config(None);
+        config.model_name = "moonshotai/Kimi-K3.1-Pro".into();
+        config.system_name = "gb300".into();
+        config.backend = BackendKind::Sglang;
+        config.backend_version = Some("0.5.21".into());
+        config.tolerate_dirless_version = true;
+        config.parallel.moe_tp_size = Some(8);
+        config.parallel.moe_ep_size = Some(1);
+        config.quantization.weight_dtype = Some(Bfloat16);
+        config.quantization.activation_dtype = Some(Bfloat16);
+        config.quantization.kv_cache_dtype = Some(Fp8);
+        config.quantization.moe_dtype = Some(W4a8Mxfp4Mxfp8);
+        config.extra = BTreeMap::from([
+            ("attention_backend".into(), "flashmla".into()),
+            ("comm_quant_mode".into(), "half".into()),
+        ]);
+        let curve = Op::KimiK31FusedAllReduce(serde_json::from_str(
+            r#"{"name":"ar","scale_factor":1,"cells":[{"batch":1,"past":1024,"exposed_ms":0.75},{"batch":1,"past":6144,"exposed_ms":1.25}]}"#,
+        ).unwrap());
+        let op = Op::Overlap(OverlapOp::new("overlap", vec![], vec![curve.clone()]));
+        let spec = EngineSpec::new(config, vec![], vec![op]);
+        let root = systems_root();
+        let restore = |s: &EngineSpec| Engine::from_spec_bytes(&s.to_bincode().unwrap(), &root);
+        let engine = restore(&spec).unwrap();
+        for (past, expected) in [(1024, 0.75), (6144, 1.25)] {
+            assert_eq!(
+                engine.predict_decode_latency_total(1, past).unwrap(),
+                expected
+            );
+            assert_eq!(engine.predict_decode_latency(1, past, 2).unwrap(), expected);
+        }
+        let last_two = engine.predict_decode_latency_total(1, 6143).unwrap() + 1.25;
+        assert_eq!(
+            engine
+                .run_generation_phase(&runtime(1, 6143, 3), 1)
+                .unwrap(),
+            last_two
+        );
+        let norm = ElementwiseOp::new("norm", 8192.0);
+        let component_ms = norm.query(engine.database(), 1).unwrap().latency_ms;
+        let fallback =
+            crate::operators::FallbackOp::new("fused", curve, vec![Op::Elementwise(norm)]);
+        let mut wrapped = spec.clone();
+        wrapped.generation_ops = vec![Op::Fallback(fallback)];
+        let wrapped_engine = restore(&wrapped).unwrap();
+        let empty = Op::Overlap(OverlapOp::new("empty", vec![], vec![]));
+        let broken = |primary, components| {
+            Op::Fallback(crate::operators::FallbackOp::new(
+                "fused", primary, components,
+            ))
+        };
+        let primary = &spec.generation_ops[0];
+        let component = Op::Elementwise(ElementwiseOp::new("norm", 8192.0));
+        let mixed = Op::Overlap(OverlapOp::new(
+            "mixed",
+            vec![component.clone()],
+            vec![primary.clone()],
+        ));
+        for invalid in [
+            broken(primary.clone(), vec![primary.clone()]),
+            broken(primary.clone(), vec![primary.clone(), component]),
+            broken(primary.clone(), vec![mixed]),
+            broken(primary.clone(), vec![]),
+            broken(primary.clone(), vec![empty.clone()]),
+            broken(broken(primary.clone(), vec![]), vec![empty]),
+        ] {
+            let mut malformed = wrapped.clone();
+            malformed.generation_ops = vec![invalid];
+            assert!(matches!(restore(&malformed),
+                Err(AicError::InvalidEngineConfig(s)) if s.contains("requires component operations")));
+        }
+        let mut nested = wrapped.clone();
+        nested.generation_ops = vec![broken(primary.clone(), wrapped.generation_ops.clone())];
+        assert_eq!(
+            restore(&nested)
+                .unwrap()
+                .predict_decode_latency_total(2, 2048)
+                .unwrap(),
+            wrapped_engine
+                .predict_decode_latency_total(2, 2048)
+                .unwrap()
+        );
+        for (past, expected) in [(6144, 1.25), (6145, component_ms)] {
+            let ctx = RuntimeContext {
+                s: past + 1,
+                ..Default::default()
+            };
+            assert_eq!(
+                wrapped.generation_ops[0]
+                    .query(wrapped_engine.database(), &ctx)
+                    .unwrap()
+                    .latency_ms,
+                expected
+            );
+            let indexed = wrapped_engine
+                .evaluate_generation_ops(&[0], 1, past + 1, 1.0, 0, None)
+                .unwrap();
+            assert_eq!(indexed[0].1, expected);
+            assert_eq!(
+                wrapped_engine.predict_decode_latency(1, past, 2).unwrap(),
+                expected
+            );
+        }
+        let row = wrapped_engine
+            .static_phase_diagnostics(1, 1024, 0, false)
+            .unwrap()
+            .remove(0);
+        assert_eq!(row.latency_ms, 0.75);
+        let sol = row.details.sol.as_ref().unwrap();
+        assert!(sol.memory_ms > 0.0);
+        assert_eq!((sol.latency_ms, sol.math_ms), (sol.memory_ms, 0.0));
+
+        let Op::Fallback(group) = &mut wrapped.generation_ops[0] else {
+            unreachable!()
+        };
+        group.primary = Box::new(Op::TokenScale(crate::operators::op::TokenScaleOp {
+            op: Box::new(spec.generation_ops[0].clone()),
+            numerator: 1,
+            denominator: 1,
+        }));
+        let wrapped_row = restore(&wrapped)
+            .unwrap()
+            .static_phase_diagnostics(1, 1024, 0, false)
+            .unwrap()
+            .remove(0);
+        assert_eq!(wrapped_row, row);
+
+        let invalid =
+            |r: Result<Engine, AicError>| matches!(r, Err(AicError::InvalidEngineConfig(_)));
+        let db =
+            PerfDatabase::load_resolved(&root, "b300_sxm", "sglang", "0.5.21", false, false, true)
+                .unwrap();
+        assert!(invalid(Engine::build(spec.clone(), Arc::new(db))));
+        let mut other_model = spec.clone();
+        other_model.engine.model_name = TEST_MODEL.into();
+        assert!(invalid(restore(&other_model)));
+        let mut wrong_tp = spec;
+        wrong_tp.engine.parallel.tp_size = 4;
+        assert!(invalid(restore(&wrong_tp)));
+
+        let injected = serde_json::to_string(&wrapped.generation_ops).unwrap();
+        wrong_tp.generation_ops.clear();
+        wrong_tp.engine.model_name = TEST_MODEL.into();
+        wrong_tp.engine.parallel.moe_tp_size = Some(4);
+        let engine = restore(&wrong_tp).unwrap();
+        for error in [
+            engine
+                .evaluate_ops_json(&injected, false, 1, 1024, 0, 1.0, None)
+                .unwrap_err(),
+            engine
+                .evaluate_ops_sol_json(&injected, false, 1, 1024, 0, 1.0, None)
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, AicError::InvalidEngineConfig(msg) if msg.contains("qualified compiled decode op"))
+            );
+        }
     }
 
     #[test]

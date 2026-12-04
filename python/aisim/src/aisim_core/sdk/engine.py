@@ -168,6 +168,7 @@ from aisim_core.sdk.rust_engine_step import (
 # - 31 (Kimi K3.1 DSA): DsaModuleOp records the sparse attention backend and
 #   cache layout. Legacy JSON defaults apply; v30 binary specs require recompilation.
 # - 32 (KDA FPM state precision): observed recurrent dtype appended to KdaOp.
+#   Kimi fused all-reduce appends tag 51. Earlier v32 readers reject this tag on decode.
 # Single owner: the Rust crate constant. Python re-exports it for
 # diagnostics/tests instead of declaring a twin to keep in sync.
 # Schema 30 adds P2P fabric selectors and independent AFD F-node width.
@@ -1085,6 +1086,12 @@ def build_engine_spec_json(
     # image configuration is compiled in.
     context_ops = json.loads(_ops_json(model.context_ops))
     generation_ops = json.loads(_ops_json(model.generation_ops))
+    if architecture == "KimiK31ForConditionalGeneration" and getattr(model, "afd_plan", None) is None:
+        from aisim_core.sdk.models.kimi_k31_allreduce import apply_kimi_fused_allreduce
+
+        generation_ops = apply_kimi_fused_allreduce(
+            generation_ops, identity, getattr(database, "systems_root", None) or systems_path
+        )
     vision = None
     if encoder_parallel is not None:
         from aisim_core.sdk.models.blocks.vit import encoder_shape_class
