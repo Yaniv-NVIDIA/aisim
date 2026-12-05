@@ -3784,7 +3784,7 @@ impl Engine {
 
     fn validate_ad_hoc_ops(ops: &[Op]) -> Result<(), AicError> {
         fn contains_kimi_curve(op: &Op) -> bool {
-            matches!(op, Op::KimiK31FusedAllReduce(_))
+            matches!(op, Op::KimiK31FusedAllReduce(_) | Op::KimiK31FusedMoe(_))
                 || op
                     .child_groups()
                     .into_iter()
@@ -3794,7 +3794,7 @@ impl Engine {
         Self::reject_sd_round_ops(ops)?;
         if ops.iter().any(contains_kimi_curve) {
             return Err(AicError::InvalidEngineConfig(
-                "Kimi fused all-reduce requires a qualified compiled decode op".into(),
+                "Kimi graph calibration requires a qualified compiled decode op".into(),
             ));
         }
         Ok(())
@@ -5909,7 +5909,7 @@ pub(crate) mod tests {
         let norm = ElementwiseOp::new("norm", 8192.0);
         let component_ms = norm.query(engine.database(), 1).unwrap().latency_ms;
         let fallback =
-            crate::operators::FallbackOp::new("fused", curve, vec![Op::Elementwise(norm)]);
+            crate::operators::FallbackOp::new("fused", curve.clone(), vec![Op::Elementwise(norm)]);
         let mut wrapped = spec.clone();
         wrapped.generation_ops = vec![Op::Fallback(fallback)];
         let wrapped_engine = restore(&wrapped).unwrap();
@@ -5928,7 +5928,7 @@ pub(crate) mod tests {
         ));
         for invalid in [
             broken(primary.clone(), vec![primary.clone()]),
-            broken(primary.clone(), vec![primary.clone(), component]),
+            broken(primary.clone(), vec![primary.clone(), component.clone()]),
             broken(primary.clone(), vec![mixed]),
             broken(primary.clone(), vec![]),
             broken(primary.clone(), vec![empty.clone()]),
@@ -6000,7 +6000,113 @@ pub(crate) mod tests {
         let db =
             PerfDatabase::load_resolved(&root, "b300_sxm", "sglang", "0.5.21", false, false, true)
                 .unwrap();
+        let wrong_sol_db = db.sol_full_view();
         assert!(invalid(Engine::build(spec.clone(), Arc::new(db))));
+        let mut moe = crate::perfmodel::engine::spec::tests::all_op_variants()
+            .into_iter()
+            .find_map(|op| match op {
+                Op::KimiK31FusedMoe(moe) => Some(moe),
+                _ => None,
+            })
+            .unwrap();
+        moe.expert.scale_factor = 92.0;
+        moe.expert.moe_kernel_source = Some(crate::operators::kimi_fused_moe::KERNEL.into());
+        moe.cells[0].past = 1024;
+        moe.cells.push(crate::operators::kimi_fused_moe::MoeCell {
+            past: 6144,
+            ..moe.cells[0].clone()
+        });
+        let moe = Op::KimiK31FusedMoe(moe);
+        let wrapped_moe = broken(moe.clone(), vec![component.clone()]);
+        wrapped.generation_ops.push(wrapped_moe.clone());
+        restore(&wrapped).expect("identity-wrapped all-reduce owns the matching MoE finalize");
+        let mut unpaired = spec.clone();
+        let pair = vec![curve.clone(), moe.clone()];
+        let router = Op::Gemm(GemmOp::new("router", 8, 16, GemmQuantMode::Bfloat16));
+        let expert = Op::Gemm(GemmOp::new("expert", 32, 16, GemmQuantMode::Bfloat16));
+        let weighted = Op::Overlap(OverlapOp::new(
+            "serial",
+            vec![curve.clone(), moe.clone(), router.clone()],
+            vec![],
+        ));
+        let complete = broken(weighted, vec![router.clone(), expert]);
+        assert_eq!(
+            broken(complete, vec![router]).weight_bytes(),
+            (8.0 + 32.0) * 16.0 * 2.0
+        );
+        let serial = Op::Overlap(OverlapOp::new("serial", pair.clone(), vec![]));
+        let enclosing = broken(serial, vec![component.clone()]);
+        let other = Op::Elementwise(ElementwiseOp::new("outer", 16384.0));
+        for op in [enclosing.clone(), broken(enclosing, vec![other])] {
+            unpaired.generation_ops = vec![op];
+            let engine = restore(&unpaired).unwrap();
+            assert_eq!(
+                engine.predict_decode_latency_total(2, 2048).unwrap(),
+                wrapped_engine
+                    .predict_decode_latency_total(2, 2048)
+                    .unwrap()
+            );
+            let db = engine.database().sol_full_view();
+            let ctx = RuntimeContext {
+                s: 1025,
+                ..Default::default()
+            };
+            let op = &engine.generation_ops[0];
+            assert_eq!(
+                op.query(&db, &ctx).unwrap(),
+                component.query(&db, &ctx).unwrap()
+            );
+            assert!(matches!(
+                op.query(&wrong_sol_db, &ctx),
+                Err(AicError::InvalidEngineConfig(_))
+            ));
+            let fpm = |op| {
+                crate::operators::fpm_sol::op_sol_latency_ms(op, &db, 1.0, 1.0, 1025.0, 0.0)
+                    .unwrap()
+            };
+            assert_eq!(fpm(op), fpm(&component));
+        }
+        for ops in [
+            vec![wrapped.generation_ops[0].clone(), moe.clone()],
+            vec![curve.clone(), wrapped_moe],
+            pair.clone(),
+            vec![broken(component, pair)],
+        ] {
+            unpaired.generation_ops = ops;
+            assert!(
+                matches!(restore(&unpaired), Err(AicError::InvalidEngineConfig(msg))
+                if msg.contains("requires component operations"))
+            );
+        }
+        let conditional = Op::Fallback(crate::operators::FallbackOp::new(
+            "conditional",
+            Op::Elementwise(ElementwiseOp::new("norm", 8192.0)),
+            vec![curve.clone()],
+        ));
+        let mut scaled = curve.clone();
+        scaled.set_scale_factor(2.0);
+        for ops in [
+            vec![Op::Overlap(OverlapOp::new(
+                "nested",
+                vec![],
+                vec![moe.clone()],
+            ))],
+            vec![moe.clone(), moe.clone(), curve.clone()],
+            vec![moe.clone(), curve.clone(), curve.clone()],
+            vec![moe.clone(), scaled],
+            vec![moe.clone(), conditional],
+            vec![Op::Overlap(OverlapOp::new(
+                "parallel",
+                vec![moe],
+                vec![curve],
+            ))],
+        ] {
+            unpaired.generation_ops = ops;
+            assert!(
+                matches!(restore(&unpaired), Err(AicError::InvalidEngineConfig(msg))
+                if msg.contains("one serial all-reduce/MoE pair"))
+            );
+        }
         let mut other_model = spec.clone();
         other_model.engine.model_name = TEST_MODEL.into();
         assert!(invalid(restore(&other_model)));
@@ -6008,22 +6114,24 @@ pub(crate) mod tests {
         wrong_tp.engine.parallel.tp_size = 4;
         assert!(invalid(restore(&wrong_tp)));
 
-        let injected = serde_json::to_string(&wrapped.generation_ops).unwrap();
         wrong_tp.generation_ops.clear();
         wrong_tp.engine.model_name = TEST_MODEL.into();
         wrong_tp.engine.parallel.moe_tp_size = Some(4);
         let engine = restore(&wrong_tp).unwrap();
-        for error in [
-            engine
-                .evaluate_ops_json(&injected, false, 1, 1024, 0, 1.0, None)
-                .unwrap_err(),
-            engine
-                .evaluate_ops_sol_json(&injected, false, 1, 1024, 0, 1.0, None)
-                .unwrap_err(),
-        ] {
-            assert!(
-                matches!(error, AicError::InvalidEngineConfig(msg) if msg.contains("qualified compiled decode op"))
-            );
+        for op in &wrapped.generation_ops {
+            let injected = serde_json::to_string(std::slice::from_ref(op)).unwrap();
+            for error in [
+                engine
+                    .evaluate_ops_json(&injected, false, 1, 1024, 0, 1.0, None)
+                    .unwrap_err(),
+                engine
+                    .evaluate_ops_sol_json(&injected, false, 1, 1024, 0, 1.0, None)
+                    .unwrap_err(),
+            ] {
+                assert!(
+                    matches!(error, AicError::InvalidEngineConfig(msg) if msg.contains("qualified compiled decode op"))
+                );
+            }
         }
     }
 

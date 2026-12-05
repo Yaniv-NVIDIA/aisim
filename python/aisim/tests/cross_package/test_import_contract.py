@@ -105,6 +105,7 @@ CORE_SDK_LEAF_MODULES = [
     "models.hybrid_moe",
     "models.kimi_k3",
     "models.kimi_k31_allreduce",
+    "models.kimi_k31_moe",
     "models.llama",
     "models.minimax_m3",
     "models.mistral3",
