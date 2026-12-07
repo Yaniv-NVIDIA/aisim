@@ -1098,9 +1098,42 @@ class DetokenizationConfig(StrictModel):
         return bool(self.base_ms or self.per_output_us)
 
 
+class KvConnectorLaunchConfig(StrictModel):
+    out_dir: str = Field(min_length=1)
+    engine: Literal["lmcache", "fake"] = "lmcache"
+    lmcache_config: str | None = Field(default=None, min_length=1)
+    args: list[str] = Field(default_factory=list)
+    python: str | None = Field(default=None, min_length=1)
+    hash_seed: int | None = Field(default=None, ge=0, le=4294967295)
+    startup_timeout_s: float = Field(default=300.0, gt=0, allow_inf_nan=False)
+
+    @field_validator("args")
+    @classmethod
+    def _preserve_launcher_options(cls, args: list[str]) -> list[str]:
+        # The engine configuration and the launch fields are the one source of these.
+        for arg in args:
+            option = arg.partition("=")[0]
+            if option in ("--socket", "--out-dir", "--block-size", "--tp", "--engine", "--lmcache-config"):
+                raise ValueError(f"engine.kv_connector.launch.args cannot override launcher-owned {option}")
+        return args
+
+    @model_validator(mode="after")
+    def _lmcache_needs_its_config(self) -> KvConnectorLaunchConfig:
+        if (self.engine == "lmcache") != (self.lmcache_config is not None):
+            raise ValueError("engine.kv_connector.launch needs lmcache_config with engine=lmcache and only then")
+        return self
+
+
 class KvConnectorConfig(StrictModel):
-    endpoint: str = Field(min_length=1)
+    endpoint: str | None = Field(default=None, min_length=1)
+    launch: KvConnectorLaunchConfig | None = None
     timeout_ms: PositiveInt = 30_000
+
+    @model_validator(mode="after")
+    def _one_source(self) -> KvConnectorConfig:
+        if (self.endpoint is None) == (self.launch is None):
+            raise ValueError("engine.kv_connector needs exactly one of endpoint and launch")
+        return self
 
 
 class EstimatorPolicyConfig(StrictModel):
@@ -2355,6 +2388,8 @@ def _validate_prediction_kv_connector(engine: EnginePredictionConfig) -> None:
     parallel = worker.parallelism
     if parallel.pipeline > 1 or (parallel.prefill_context or 1) > 1 or (parallel.decode_context or 1) > 1:
         raise ValueError("engine.kv_connector does not support pipeline or context parallelism")
+    if connector.endpoint is None:
+        return  # launched workers get their own sockets
     # Every attention-DP rank of every replica talks to its own connector worker.
     for size, placeholder in (
         (worker.parallelism.replicas, "{worker}"),
